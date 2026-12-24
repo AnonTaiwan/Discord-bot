@@ -5,6 +5,7 @@ from typing import Iterator
 
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine
 
 from internal import utils
@@ -15,6 +16,17 @@ DATABASE_PATH = utils.ROOT_DIR / DB_FILENAME
 DATABASE_URL = f"sqlite:///{DATABASE_PATH.as_posix()}"
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+
+
+@event.listens_for(engine, "connect")
+def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA busy_timeout=5000;")
+        cursor.execute("PRAGMA foreign_keys=ON;")
+    finally:
+        cursor.close()
 
 
 def init_db() -> None:
