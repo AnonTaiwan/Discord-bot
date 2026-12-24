@@ -1,21 +1,18 @@
+import os
 import sys
+from logging.config import fileConfig
 from pathlib import Path
 
-from logging.config import fileConfig
-
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
-
 from alembic import context
-
-import model  # noqa: F401
-
+from sqlalchemy import engine_from_config, pool
 from sqlmodel import SQLModel
 
 # ensure repo root is on sys.path so `internal` and `model` imports work
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+import model  # noqa: E402, F401
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -24,7 +21,7 @@ config = context.config
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # import project DB config/URL so alembic uses the same DB as the app
 try:
@@ -34,48 +31,44 @@ except Exception:
 
 target_metadata = SQLModel.metadata
 
-# if project DB is available, override the ini sqlalchemy.url option so
-# alembic uses the same database defined in config/config.yaml
-if project_db is not None:
+# Respect explicit URL overrides (ALEMBIC_DATABASE_URL or non-default sqlalchemy.url)
+# so isolated dry-runs against /tmp copies never accidentally touch sqlite.db.
+env_db_url = os.environ.get("ALEMBIC_DATABASE_URL")
+current_url = config.get_main_option("sqlalchemy.url")
+if env_db_url:
+    config.set_main_option("sqlalchemy.url", env_db_url)
+elif project_db is not None and (not current_url or current_url == "sqlite:///sqlite.db"):
     config.set_main_option("sqlalchemy.url", project_db.DATABASE_URL)
-
-# other values from the config, defined by the needs of env.py,
-# can be acquired:
-# my_important_option = config.get_main_option("my_important_option")
-# ... etc.
 
 
 def run_migrations_offline() -> None:
-    """Run migrations in 'offline' mode.
-
-    This configures the context with just a URL
-    and not an Engine, though an Engine is acceptable
-    here as well.  By skipping the Engine creation
-    we don't even need a DBAPI to be available.
-
-    Calls to context.execute() here emit the given string to the
-    script output.
-
-    """
+    """Run migrations in 'offline' mode."""
     url = config.get_main_option("sqlalchemy.url")
     context.configure(
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        render_as_batch=True,
     )
 
     with context.begin_transaction():
         context.run_migrations()
 
 
+def _exec_sqlite_pragma(connection, pragma_sql: str):
+    """Execute a SQLite PRAGMA directly on the DBAPI cursor outside any transaction."""
+    dbapi_conn = connection.connection.dbapi_connection
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute(pragma_sql)
+        return cursor.fetchall()
+    finally:
+        cursor.close()
+
+
 def run_migrations_online() -> None:
-    """Run migrations in 'online' mode.
-
-    In this scenario we need to create an Engine
-    and associate a connection with the context.
-
-    """
+    """Run migrations in 'online' mode."""
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
@@ -83,10 +76,27 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
+        is_sqlite = connection.dialect.name == "sqlite"
+        if is_sqlite:
+            _exec_sqlite_pragma(connection, "PRAGMA foreign_keys=OFF")
 
-        with context.begin_transaction():
-            context.run_migrations()
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            render_as_batch=True,
+        )
+
+        try:
+            with context.begin_transaction():
+                context.run_migrations()
+        finally:
+            if is_sqlite:
+                _exec_sqlite_pragma(connection, "PRAGMA foreign_keys=ON")
+
+        if is_sqlite:
+            violations = _exec_sqlite_pragma(connection, "PRAGMA foreign_key_check")
+            if violations:
+                raise RuntimeError(f"SQLite foreign_key_check failed after migration: {violations}")
 
 
 if context.is_offline_mode():
