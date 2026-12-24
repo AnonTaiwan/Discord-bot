@@ -1,4 +1,6 @@
+import asyncio
 import random
+from pathlib import Path
 
 import aiohttp
 import discord
@@ -7,6 +9,7 @@ from discord.ext import commands
 from pypinyin import Style, lazy_pinyin
 
 from internal import utils
+from internal.security import validate_static_basename
 from model import user_webhook
 
 LLAMA_ID = 870191937913774091
@@ -70,13 +73,13 @@ class AutoReply(commands.Cog):
 
         try:
             if webhook_user_id is not None and not message.author.bot:
-                webhook_data = user_webhook.get_webhook_data(webhook_user_id, message.channel.id)
+                webhook_data = await asyncio.to_thread(user_webhook.get_webhook_data, webhook_user_id, message.channel.id)
 
                 if webhook_data is None or not await utils.is_webhook_avaliable(webhook_data.webhook_id, self.bot):
                     webhook_id, webhook_token = await utils.create_webhook(message.channel, webhook_user_id)
                     if webhook_id is None or webhook_token is None:
                         return
-                    await user_webhook.update_user_webhook(webhook_user_id, message.channel.id, webhook_id, webhook_token)
+                    await user_webhook.update_user_webhook(webhook_user_id, message.channel.id, webhook_id, webhook_token, "", b"")
                 else:
                     webhook_id, webhook_token = webhook_data.webhook_id, webhook_data.webhook_token
 
@@ -103,7 +106,8 @@ class AutoReply(commands.Cog):
             if message.author.id == user_id and random.random() <= probability:
                 try:
                     if is_media:
-                        await message.channel.send(file=discord.File(reply))
+                        media_path = validate_static_basename(Path(reply).name, utils.STATIC_DIR)
+                        await message.channel.send(file=discord.File(str(media_path)))
                     else:
                         await message.channel.send(reply)
                 except Exception as e:

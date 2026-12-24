@@ -1,9 +1,14 @@
+import re
 from datetime import datetime
 
 import discord
 from discord.ext import commands
 
 from internal import utils
+from internal.security import validate_static_basename
+
+COG_DIR = utils.ROOT_DIR / "cog"
+VALID_COG_FILENAME_RE = re.compile(r"^[a-zA-Z0-9_]+\.py$")
 
 
 class CogManager(commands.Cog):
@@ -24,11 +29,14 @@ class CogManager(commands.Cog):
             # 檢查是否有附加檔案
             for attachment in message.attachments:
                 if attachment.filename.endswith(".py"):
-                    # 假設所有 cog 都在 cog 資料夾中
-                    # 儲存檔案
-                    from pathlib import Path
-
-                    cog_path_obj = Path(f"cog/{attachment.filename}")
+                    if not VALID_COG_FILENAME_RE.fullmatch(attachment.filename):
+                        await message.channel.send(f"❌ 不合法的檔案名稱：`{attachment.filename}`")
+                        continue
+                    try:
+                        cog_path_obj = validate_static_basename(attachment.filename, COG_DIR)
+                    except ValueError as exc:
+                        await message.channel.send(f"❌ 檔案路徑驗證失敗：`{exc}`")
+                        continue
                     await attachment.save(fp=cog_path_obj)
                     await message.channel.send(f"✅ 已更新 `{attachment.filename}`")
                     self.logger.info(f"{message.author.name}: 更新 {attachment.filename}")

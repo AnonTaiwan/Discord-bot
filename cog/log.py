@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import sys
 from datetime import datetime
 
@@ -7,7 +8,10 @@ import discord
 from discord.ext import commands
 
 from internal import utils
+from internal.security import validate_static_basename
 from model.log import CommandLog, record_log
+
+DATE_RE = re.compile(r"^\d{8}$")
 
 
 class Log(commands.Cog):
@@ -27,7 +31,8 @@ class Log(commands.Cog):
         if opt_str:
             command_content += f" {opt_str}"
 
-        record_log(
+        await asyncio.to_thread(
+            record_log,
             user_name=ctx.author.name,
             command_content=command_content,
             user_id=ctx.author.id,
@@ -40,7 +45,8 @@ class Log(commands.Cog):
 
         if message.content and message.content.startswith("!"):
             if message.author.id in utils.DEVELOPER:
-                record_log(
+                await asyncio.to_thread(
+                    record_log,
                     user_name=message.author.name,
                     command_content=message.content,
                     user_id=message.author.id,
@@ -78,10 +84,18 @@ class Log(commands.Cog):
                 await ctx.respond("日誌目錄不存在。")
                 return
             if date is None:
-                # 設置日誌文件名（包含日期）
-                log_filename = utils.LOGS_DIR / f"bot_{datetime.now().strftime('%Y%m%d')}.log"
+                target_date = datetime.now().strftime("%Y%m%d")
             else:
-                log_filename = utils.LOGS_DIR / f"bot_{date}.log"
+                if not DATE_RE.fullmatch(date):
+                    await ctx.respond("❌ 日期格式無效，請使用 YYYYMMDD（例如 20250627）。", ephemeral=True)
+                    return
+                target_date = date
+
+            try:
+                log_filename = validate_static_basename(f"bot_{target_date}.log", utils.LOGS_DIR)
+            except ValueError:
+                await ctx.respond("❌ 無效的日誌檔案路徑。", ephemeral=True)
+                return
 
             # 檢查日誌文件是否存在
             if not os.path.isfile(log_filename):
