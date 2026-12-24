@@ -2,13 +2,22 @@ import json
 import logging
 from datetime import time, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 import discord
 from discord.ext import commands
 
 from internal import config
+from internal.discord_guards import (
+    is_developer,
+    is_guild_admin,
+    is_in_bot_playground,
+    is_operator,
+    is_unlimited,
+    is_worker,
+)
 
-# 時區設定
+# 預設時區設定（僅作為排程基底與 fallback，各伺服器時區請由 GuildCoreConfig.timezone 讀取）
 
 TIME_ZONE = timezone(timedelta(hours=8))
 
@@ -50,102 +59,69 @@ GOOGLE_REFRESH_TOKEN = ""
 
 load_config()
 
-# Discord 相關配置
-
-CRYCHIC_GUILD_ID = 1354510853524815993
-ADMIN_CHANNEL_ID = 1357392625992466653
-OFFTOPIC_CHANNEL_ID = 1354880766126985358
-BOT_PLAYGROUND_CHANNEL_ID = 1407248459949543455
-COSPLAY_CHANNEL_ID = 1393601688157421792
-TEST_CHANNEL_ID = 1405253533540024340
-TTS_CHANNEL_ID = 1365650391496134656
-CHANNEL_LOG_CHANNEL_ID = 1452275801230671935
-WORKER_CHANNEL_ID = 1447639940681830451
-
-MYGO_ROLE_ID = 1357307636382699631
-NOTIFY_ROLE_ID = 1359436045837406329
-NO_MYGO_ROLE_ID = 1411978158240174160
-MC_MANAGER_ROLE_ID = 1435187605229801572
-SOCIAL_MEDIA_MANAGER_ROLE_ID = 1359938675768557719
-BOT_ROLE_ID = 1354877034991456480
-DEVELOPER_ROLE_ID = 1361994254536409088
-WORKER_ROLE_ID = 1447639989126037534
-ENRICH_CHANNEL_IDS = [OFFTOPIC_CHANNEL_ID, BOT_PLAYGROUND_CHANNEL_ID, COSPLAY_CHANNEL_ID]
-
-# Google Drive 相關配置
-
-CONFERENCE_FOLDER_ID = "11IjCJgEVHM7Uimzr8QrswknHbb1vBkzo"  # 會議錄音資料夾 ID
-
 # 通用函數
 
 
-def get_logger(name):
+def get_logger(name: str) -> logging.Logger:
     """獲取 logger。設定集中在 bot.py 處理，此處僅回傳以避免重複配置引起的資源洩漏。"""
     return logging.getLogger(name)
 
 
-def is_developer(user: discord.Member | discord.User) -> bool:
-    """檢查使用者是否為開發者"""
-    return user.id in DEVELOPER
+# 向下相容別名（委派至 guild-aware 權限輔助函式）
+is_admin = is_guild_admin
+
+__all__ = [
+    "TIME_ZONE",
+    "MIDNIGHT",
+    "MORNING",
+    "ROOT_DIR",
+    "LOGS_DIR",
+    "JSON_DIR",
+    "STATIC_DIR",
+    "TMP_DIR",
+    "DEVELOPER",
+    "BOT_TOKEN",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "GOOGLE_REFRESH_TOKEN",
+    "load_config",
+    "get_logger",
+    "is_developer",
+    "is_guild_admin",
+    "is_admin",
+    "is_operator",
+    "is_worker",
+    "is_in_bot_playground",
+    "is_unlimited",
+    "check_exist_or_create_json",
+    "read_json",
+    "write_json",
+    "is_webhook_avaliable",
+    "is_webhook_available",
+    "clean_webhook",
+    "create_webhook",
+]
 
 
-def is_operator(user: discord.Member | discord.User) -> bool:
-    """檢查使用者是否為開發者、管理員或小編"""
-    if not isinstance(user, discord.Member):
-        return False
-    if user.id in DEVELOPER:
-        return True
-    if any(role.id == DEVELOPER_ROLE_ID for role in user.roles):
-        return True
-    if any(role.id == SOCIAL_MEDIA_MANAGER_ROLE_ID for role in user.roles):
-        return True
-    return False
-
-
-def is_admin(user: discord.Member | discord.User) -> bool:
-    """檢查使用者是否為管理員"""
-    if not isinstance(user, discord.Member):
-        return False
-    return bool(user.guild_permissions and user.guild_permissions.administrator)
-
-
-def is_worker(user: discord.Member | discord.User) -> bool:
-    """檢查使用者是否為工作人員"""
-    if not isinstance(user, discord.Member):
-        return False
-    if is_developer(user):
-        return True
-    return any(role.id == WORKER_ROLE_ID for role in user.roles)
-
-
-def is_in_bot_playground(channel: discord.TextChannel) -> bool:
-    """檢查使用者是否在 Bot Playground 頻道"""
-    return channel.id == BOT_PLAYGROUND_CHANNEL_ID
-
-
-def is_unlimited(user: discord.Member | discord.User, channel: discord.TextChannel) -> bool:
-    """檢查使用者是否為無限權限（開發者、管理員）"""
-    return is_developer(user) or is_admin(user) or is_in_bot_playground(channel)
-
-
-def check_exist_or_create_json(logger: logging.Logger, file: Path, default_content: dict = {}):
+def check_exist_or_create_json(logger: logging.Logger, file: Path, default_content: dict | None = None):
+    content = {} if default_content is None else default_content
     if not file.exists():
         file.parent.mkdir(parents=True, exist_ok=True)
         with open(file, "w", encoding="utf-8") as f:
-            json.dump(default_content, f, ensure_ascii=False, indent=4)
+            json.dump(content, f, ensure_ascii=False, indent=4)
         logger.info(f"{file} 不存在，已創建一個空的 {file}")
     else:
         logger.info(f"{file} 已存在")
 
 
-def read_json(logger: logging.Logger, file: Path, default_content: dict = {}) -> dict:
+def read_json(logger: logging.Logger, file: Path, default_content: dict | None = None) -> dict:
+    fallback = {} if default_content is None else default_content
     with open(file, "r", encoding="utf-8") as f:
         try:
             content = json.load(f)
-            # logger.info(f"已成功讀取 {file}")
         except json.JSONDecodeError as e:
             logger.error(f"讀取 {file} 時發生錯誤：{e}")
-            content = default_content
+            content = fallback
     return content
 
 
@@ -160,7 +136,7 @@ def write_json(logger: logging.Logger, file: Path, data: dict) -> bool:
             return False
 
 
-async def is_webhook_avaliable(webhook_id: int, bot: commands.Bot):
+async def is_webhook_avaliable(webhook_id: int, bot: commands.Bot) -> bool:
     try:
         _ = await bot.fetch_webhook(webhook_id)
         return True
@@ -168,31 +144,62 @@ async def is_webhook_avaliable(webhook_id: int, bot: commands.Bot):
         return False
 
 
-async def __clean_webhook(channel):
-    webhooks = await channel.webhooks()
-    if len(webhooks) <= 9:
+is_webhook_available = is_webhook_avaliable
+
+
+async def clean_webhook(
+    channel: discord.TextChannel,
+    bot: Optional[commands.Bot] = None,
+    *,
+    max_keep: int = 9,
+) -> None:
+    """Delete oldest bot-owned webhooks in `channel` when webhook count exceeds `max_keep`.
+
+    Strictly filters to webhooks created by this bot so third-party webhooks are never deleted.
+    """
+    if bot is not None:
+        if bot.user is None:
+            return
+        bot_user_id: Optional[int] = bot.user.id
+    else:
+        me = getattr(getattr(channel, "guild", None), "me", None)
+        bot_user_id = me.id if me is not None else None
+
+    if bot_user_id is None:
         return
-    # 選擇要刪除的（例如：保留最新的 9 個）
-    webhooks_to_delete = sorted(webhooks, key=lambda w: w.created_at)[:-9]  # 刪最舊的
+
+    webhooks = await channel.webhooks()
+    if len(webhooks) <= max_keep:
+        return
+
+    excess = len(webhooks) - max_keep
+    bot_owned = [w for w in webhooks if w.user is not None and w.user.id == bot_user_id]
+    webhooks_to_delete = sorted(bot_owned, key=lambda w: w.created_at)[:excess]
 
     for webhook in webhooks_to_delete:
         try:
-            await webhook.delete(reason="超過 Discord 限制，自動清除")
+            await webhook.delete(reason="超過 Discord 限制，自動清除機器人自建 Webhook")
         except Exception:
             continue
 
 
-async def create_webhook(channel: discord.TextChannel, member_id: int):
+async def create_webhook(
+    channel: discord.TextChannel,
+    member_id: int,
+    bot: Optional[commands.Bot] = None,
+):
     try:
-        await __clean_webhook(channel)
+        await clean_webhook(channel, bot=bot)
         member_data = channel.guild.get_member(member_id)
         if member_data is None:
             return None, None
 
         name = member_data.display_name
-        avatar_bytes = await member_data.display_avatar.read()
+        avatar_bytes = None
+        if member_data.display_avatar is not None:
+            avatar_bytes = await member_data.display_avatar.read()
         webhook = await channel.create_webhook(name=name, avatar=avatar_bytes)
         return webhook.id, webhook.token
     except Exception as e:
-        print(e)
+        get_logger(__name__).error(f"建立 Webhook 失敗：{e}")
         return None, None
