@@ -1,207 +1,200 @@
-from datetime import datetime, time
+import asyncio
+import re
+from datetime import date, datetime, timedelta
 
+import discord
 from discord.ext import commands, tasks
 
 from internal import utils
-from model.log import log_task
+from internal.guild_config import config_store, to_guild_local, utc_now_naive
+from internal.module_schemas import CustomRoutineItem, RoutineMessageConfig
 
-retouch_picture_remind_time = [
-    time(hour=14, minute=0, second=0, tzinfo=utils.TIME_ZONE),
-    time(hour=20, minute=0, second=0, tzinfo=utils.TIME_ZONE),
-]
+WEEKDAYS_ZH = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+_SAFE_TEMPLATE_TOKEN_RE = re.compile(r"\{(days|year|month|day|year_prefix|years|anni|date|target_date)\}")
+SAFE_ALLOWED_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True)
 
-fall_remind_time = [
-    time(hour=13, minute=0, second=0, tzinfo=utils.TIME_ZONE),
-    time(hour=20, minute=0, second=0, tzinfo=utils.TIME_ZONE),
-]
 
-GSAT_AST_CAP_remind_time = [time(hour=8, minute=0, second=0, tzinfo=utils.TIME_ZONE)]
+def _render_safe_template(template: str, values: dict[str, object]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in values:
+            return str(values[key])
+        return match.group(0)
 
-GSAT_day = datetime(year=2026, month=1, day=17, hour=0, minute=0, second=0, microsecond=0, tzinfo=utils.TIME_ZONE)
-AST_day = datetime(year=2026, month=7, day=13, hour=0, minute=0, second=0, microsecond=0, tzinfo=utils.TIME_ZONE)
-
-GSAT_AST_candidates = [844613477485772822, 838291392047743016]
-
-CAP_day = datetime(year=2026, month=5, day=16, hour=0, minute=0, second=0, microsecond=0, tzinfo=utils.TIME_ZONE)
-
-CAP_candidates = [854559172522409994]
-
-anon_taiwan_creation_day = datetime(year=2025, month=1, day=3, hour=0, minute=0, second=0, microsecond=0, tzinfo=utils.TIME_ZONE)
+    return _SAFE_TEMPLATE_TOKEN_RE.sub(_replace, template)
 
 
 class RoutineMessage(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self._dispatched_slots: dict[int, set[tuple[date, int, str]]] = {}
 
         self.logger = utils.get_logger(__name__)
         self.logger.info("cog/routine_message.py: 日誌系統初始化完成")
-        if self.bot.is_ready():
-            self._start_loops()
-
-    def _start_loops(self):
-        if not self.fall_remind.is_running():
-            self.fall_remind.start()
-
-        if not self.CAP_remind.is_running():
-            self.CAP_remind.start()
-
-        if not self.anon_taiwan_anniversary_remind.is_running():
-            self.anon_taiwan_anniversary_remind.start()
-
-        if not self.greeting_message.is_running():
-            self.greeting_message.start()
+        if self.bot.is_ready() and not self.hourly_dispatcher.is_running():
+            self.hourly_dispatcher.start()
 
     def cog_unload(self):
-        self.retouch_picture_remind.cancel()
-        self.fall_remind.cancel()
-        self.GSAT_AST_remind.cancel()
-        self.CAP_remind.cancel()
-        self.anon_taiwan_anniversary_remind.cancel()
-        self.lunar_new_year_remind.cancel()
-        self.greeting_message.cancel()
+        self.hourly_dispatcher.cancel()
+
+    def _is_slot_dispatched(self, guild_id: int, local_date: date, local_hour: int, slot_key: str) -> bool:
+        slots = self._dispatched_slots.setdefault(guild_id, set())
+        cutoff = local_date - timedelta(days=1)
+        slots.difference_update({slot for slot in slots if slot[0] < cutoff})
+        return (local_date, local_hour, slot_key) in slots
+
+    def _mark_slot_dispatched(self, guild_id: int, local_date: date, local_hour: int, slot_key: str) -> None:
+        slots = self._dispatched_slots.setdefault(guild_id, set())
+        slots.add((local_date, local_hour, slot_key))
 
     @commands.Cog.listener()
     async def on_ready(self):
-        # if not self.retouch_picture_remind.is_running():
-        #     self.retouch_picture_remind.start()
+        if not self.hourly_dispatcher.is_running():
+            self.hourly_dispatcher.start()
 
-        # if not self.GSAT_AST_remind.is_running():
-        #     self.GSAT_AST_remind.start()
+    def _render_custom_routine(
+        self,
+        routine: CustomRoutineItem,
+        local_now: datetime,
+    ) -> str | None:
+        local_today: date = local_now.date()
 
-        if not self.fall_remind.is_running():
-            self.fall_remind.start()
-
-        if not self.CAP_remind.is_running():
-            self.CAP_remind.start()
-
-        if not self.anon_taiwan_anniversary_remind.is_running():
-            self.anon_taiwan_anniversary_remind.start()
-
-        if not self.greeting_message.is_running():
-            self.greeting_message.start()
-
-    @tasks.loop(time=retouch_picture_remind_time)
-    @log_task("retouch_picture_remind")
-    async def retouch_picture_remind(self):
-        channel = self.bot.get_channel(utils.COSPLAY_CHANNEL_ID)
-
-        now = datetime.now(utils.TIME_ZONE)
-        if now.hour == 14:
-            message = "每日監督椰子修圖 (1/2)"
-        elif now.hour == 20:
-            message = "每日監督椰子修圖 (2/2)"
-
-        try:
-            await channel.send(message)
-        except Exception as e:
-            self.logger.error(f"Error sending retouch picture remind message: {e}")
-
-    @tasks.loop(time=fall_remind_time)
-    @log_task("fall_remind")
-    async def fall_remind(self):
-        channel = self.bot.get_channel(utils.OFFTOPIC_CHANNEL_ID)
-
-        now = datetime.now(utils.TIME_ZONE)
-        if now.hour == 13:
-            message = "每日提醒琪涵雅女裝 (1/2)\n每日提醒優打女裝 (1/2)\n每日提醒高麗菜女裝 (1/2)"
-        elif now.hour == 20:
-            message = "每日提醒琪涵雅女裝 (2/2)\n每日提醒優打女裝 (2/2)\n每日提醒高麗菜女裝 (2/2)"
-
-        try:
-            await channel.send(message)
-        except Exception as e:
-            self.logger.error(f"Error sending fall remind message: {e}")
-
-    @tasks.loop(time=GSAT_AST_CAP_remind_time)
-    @log_task("GSAT_AST_remind")
-    async def GSAT_AST_remind(self):
-        channel = self.bot.get_channel(utils.OFFTOPIC_CHANNEL_ID)
-
-        now = datetime.now(utils.TIME_ZONE)
-        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-
-        days = (AST_day - today).days
-
-        message = ""
-        if days > 0:
-            message = f"距離 2026 大學分科測驗還有 {days} 天，考生加油！"
-        elif -2 <= days <= 0:
-            message = f"今天是 2026 大學分科測驗 Day {1 - days}，考生加油！"
-
-        try:
-            candidates_mentions = "\n".join([f"<@{candidate_id}>" for candidate_id in GSAT_AST_candidates])
-
-            await channel.send(f"{message}\n\n{candidates_mentions}")
-        except Exception as e:
-            self.logger.error(f"Error reminding GSAT_AST candidates: {e}")
-
-    @tasks.loop(time=GSAT_AST_CAP_remind_time)
-    @log_task("CAP_remind")
-    async def CAP_remind(self):
-        channel = self.bot.get_channel(utils.OFFTOPIC_CHANNEL_ID)
-
-        now = datetime.now(utils.TIME_ZONE)
-        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-
-        days = (CAP_day - today).days
-
-        message = ""
-        if days > 0:
-            message = f"距離 2026 國中教育會考還有 {days} 天，考生加油！"
-        elif -1 <= days <= 0:
-            message = f"今天是 2026 國中教育會考 Day {1 - days}，考生加油！"
+        if routine.kind == "daily":
+            text = routine.message
+        elif routine.kind == "countdown":
+            if not routine.target_date:
+                return None
+            try:
+                target = datetime.strptime(routine.target_date, "%Y-%m-%d").date()
+            except ValueError:
+                return None
+            days = (target - local_today).days
+            if days > 0:
+                text = _render_safe_template(
+                    routine.message,
+                    {
+                        "days": days,
+                        "date": routine.target_date,
+                        "target_date": routine.target_date,
+                        "year": target.year,
+                        "month": target.month,
+                        "day": target.day,
+                    },
+                )
+            elif days == 0:
+                if routine.event_days > 1:
+                    text = f"今天是 {routine.name} Day 1！"
+                else:
+                    text = f"今天是 {routine.name}！"
+            elif routine.event_days > 1 and -routine.event_days < days < 0:
+                text = f"今天是 {routine.name} Day {1 - days}！"
+            else:
+                return None
+        elif routine.kind == "anniversary":
+            if not routine.target_date:
+                return None
+            try:
+                target = datetime.strptime(routine.target_date, "%Y-%m-%d").date()
+            except ValueError:
+                return None
+            if local_today.month != target.month or local_today.day != target.day:
+                return None
+            years = local_today.year - target.year
+            if years < 0:
+                return None
+            text = _render_safe_template(
+                routine.message,
+                {
+                    "years": years,
+                    "anni": years,
+                    "year": local_today.year,
+                    "month": target.month,
+                    "day": target.day,
+                },
+            )
+        elif routine.kind == "one_time":
+            if not routine.target_date:
+                return None
+            try:
+                target = datetime.strptime(routine.target_date, "%Y-%m-%d").date()
+            except ValueError:
+                return None
+            if local_today != target:
+                return None
+            text = routine.message
         else:
+            return None
+
+        if routine.mention_user_ids:
+            mentions = "\n".join(f"<@{uid}>" for uid in routine.mention_user_ids)
+            text = f"{text}\n\n{mentions}"
+
+        return text
+
+    async def _dispatch_guild(self, guild: discord.Guild, now_utc: datetime) -> None:
+        core_cfg = await asyncio.to_thread(config_store.get_core_config, guild.id)
+        cfg: RoutineMessageConfig = await asyncio.to_thread(config_store.get_module_config, guild.id, "routine_message")  # type: ignore[assignment]
+        local_now = to_guild_local(now_utc, core_cfg.timezone)
+        local_date = local_now.date()
+        local_hour = local_now.hour
+
+        if (
+            cfg.greeting_enabled
+            and local_hour == cfg.greeting_hour
+            and not self._is_slot_dispatched(guild.id, local_date, local_hour, "__greeting__")
+        ):
+            greeting_channel_id = cfg.greeting_channel_id or core_cfg.offtopic_channel_id
+            if greeting_channel_id is not None:
+                channel = guild.get_channel(greeting_channel_id)
+                if isinstance(channel, discord.TextChannel):
+                    try:
+                        await channel.send(
+                            f"早安 {WEEKDAYS_ZH[local_now.weekday()]}",
+                            allowed_mentions=SAFE_ALLOWED_MENTIONS,
+                        )
+                        self._mark_slot_dispatched(guild.id, local_date, local_hour, "__greeting__")
+                    except Exception as e:
+                        self.logger.error(f"Error sending greeting message in guild {guild.id}: {e}")
+                else:
+                    self.logger.warning(f"伺服器 {guild.id} 找不到可用的早安通知文字頻道 {greeting_channel_id}")
+
+        for routine in cfg.custom_routines:
+            try:
+                if local_hour not in routine.hours:
+                    continue
+
+                slot_key = f"routine:{routine.id}"
+                if self._is_slot_dispatched(guild.id, local_date, local_hour, slot_key):
+                    continue
+
+                channel = guild.get_channel(routine.channel_id)
+                if not isinstance(channel, discord.TextChannel):
+                    self.logger.warning(f"伺服器 {guild.id} 的自訂排程 '{routine.id}' 目標頻道 {routine.channel_id} 不存在或非文字頻道")
+                    continue
+
+                content = self._render_custom_routine(routine, local_now)
+                if not content:
+                    continue
+
+                await channel.send(content, allowed_mentions=SAFE_ALLOWED_MENTIONS)
+                self._mark_slot_dispatched(guild.id, local_date, local_hour, slot_key)
+            except Exception as e:
+                self.logger.error(f"Error executing custom routine '{routine.id}' in guild {guild.id}: {e}")
+
+    @tasks.loop(minutes=15)
+    async def hourly_dispatcher(self):
+        if not self.bot.is_ready():
             return
-
-        try:
-            candidates_mentions = "\n".join([f"<@{candidate_id}>" for candidate_id in CAP_candidates])
-
-            await channel.send(f"{message}\n\n{candidates_mentions}")
-        except Exception as e:
-            self.logger.error(f"Error reminding CAP candidates: {e}")
-
-    @tasks.loop(time=utils.MIDNIGHT)
-    @log_task("anon_taiwan_anniversary_remind")
-    async def anon_taiwan_anniversary_remind(self):
-        channel = self.bot.get_channel(utils.OFFTOPIC_CHANNEL_ID)
-
-        now = datetime.now(utils.TIME_ZONE)
-        if now.month != anon_taiwan_creation_day.month or now.day != anon_taiwan_creation_day.day:
-            return
-
-        anni = now.year - anon_taiwan_creation_day.year
-
-        try:
-            await channel.send(f"今天是阿農台灣成立 {anni} 週年紀念日！🎉🎉🎉\n大家要支持阿農台灣一輩子喔！👊")
-        except Exception as e:
-            self.logger.error(f"Error sending anon taiwan anniversary message: {e}")
-
-    @tasks.loop(time=utils.MIDNIGHT)
-    @log_task("lunar_new_year_remind")
-    async def lunar_new_year_remind(self):
-        channel = self.bot.get_channel(utils.OFFTOPIC_CHANNEL_ID)
-
-        now = datetime.now(utils.TIME_ZONE)
-        if now.year != 2026 or now.month != 2 or now.day != 17:
-            return
-
-        try:
-            await channel.send("終於度過除夕來到了大年初一！\n祝大家新年快樂！🎉🎉🎉\n今年也要開開心心的一起當邦豚喔！！！")
-        except Exception as e:
-            self.logger.error(f"Error sending lunar new year message: {e}")
-
-    @tasks.loop(time=utils.MORNING)
-    @log_task("greeting_message")
-    async def greeting_message(self):
-        channel = self.bot.get_channel(utils.OFFTOPIC_CHANNEL_ID)
-
-        now = datetime.now(utils.TIME_ZONE).weekday()
-        weeks = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-
-        try:
-            await channel.send(f"早安 {weeks[now]}")
-        except Exception as e:
-            self.logger.error(f"Error sending greeting message: {e}")
+        now_utc = utc_now_naive()
+        enabled_guilds = await asyncio.to_thread(config_store.list_enabled_guilds, "routine_message")
+        for guild_id in enabled_guilds:
+            try:
+                guild = self.bot.get_guild(guild_id)
+                if guild is None:
+                    continue
+                await self._dispatch_guild(guild, now_utc)
+            except Exception as e:
+                self.logger.error(f"Error dispatching routine messages for guild {guild_id}: {e}")
 
 
 def setup(bot: commands.Bot):
