@@ -1,23 +1,45 @@
 import asyncio
 import logging
 import os
+import signal
+import sys
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from typing import Optional
 
 import discord
 from discord.ext import commands
 
 from internal import db, utils
+from internal.config import CONFIG, validate_web_config
+from internal.guild_config import config_store
+from internal.runtime import BotRuntime
+from model import log as log_model
+from model import web_session as web_session_model
+
+SESSION_PRUNE_INTERVAL_SECONDS = 6 * 60 * 60  # 6 hours
+LOG_PRUNE_INTERVAL_SECONDS = 6 * 60 * 60  # 6 hours
+LOG_RETENTION_DAYS = 90
 
 
 class MyBot(commands.Bot):
-    def __init__(self):
-        super().__init__(intents=discord.Intents.all())
+    def __init__(self, runtime: Optional[BotRuntime] = None):
+        super().__init__(
+            intents=discord.Intents.all(),
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+        )
+        self.runtime = runtime
+        self.request_shutdown = runtime.request_shutdown if runtime is not None else self._fallback_shutdown
+        self.request_restart = runtime.request_restart if runtime is not None else self._fallback_restart
         self.date = datetime.now().strftime("%Y%m%d")
-        self.initial_extensions = []
-        for p in Path("./cog").iterdir():
-            if p.suffix == ".py":
-                self.initial_extensions.append(f"cog.{p.stem}")
+        self.initial_extensions = sorted(f"cog.{p.stem}" for p in Path("./cog").iterdir() if p.suffix == ".py")
+
+    def _fallback_shutdown(self) -> None:
+        if not self.is_closed():
+            asyncio.create_task(self.close())
+
+    def _fallback_restart(self) -> None:
+        self._fallback_shutdown()
 
     async def on_ready(self):
         game = discord.Game("🦪")
@@ -25,8 +47,72 @@ class MyBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=game)
         self.remove_command("help")
         # 防止斷線重連時重複創建 task
-        if not hasattr(self, "midnight_log_task"):
+        if not hasattr(self, "midnight_log_task") or self.midnight_log_task.done():
             self.midnight_log_task = self.loop.create_task(self.auto_update_log_at_midnight())
+        await self._sync_all_guilds()
+
+    async def _sync_all_guilds(self) -> None:
+        logger = logging.getLogger("bot")
+        guild_snapshots = [(g.id, g.name, g.icon.key if g.icon else None) for g in self.guilds]
+        if not guild_snapshots:
+            return
+
+        def _sync_sync() -> None:
+            for gid, name, icon_hash in guild_snapshots:
+                try:
+                    config_store.ensure_guild_record(gid, name, icon_hash)
+                except Exception as exc:
+                    logger.warning("Failed to sync guild %s on_ready: %s", gid, exc)
+
+        await asyncio.to_thread(_sync_sync)
+
+    async def on_guild_join(self, guild: discord.Guild):
+        logger = logging.getLogger("bot")
+        try:
+            await asyncio.to_thread(
+                config_store.ensure_guild_record,
+                guild.id,
+                guild.name,
+                guild.icon.key if guild.icon else None,
+            )
+            logger.info("Joined guild %s (%s)", guild.name, guild.id)
+        except Exception as exc:
+            logger.error("Failed to record joined guild %s: %s", guild.id, exc)
+
+    async def on_guild_remove(self, guild: discord.Guild):
+        logger = logging.getLogger("bot")
+        try:
+            await asyncio.to_thread(config_store.mark_guild_inactive, guild.id)
+            logger.info("Removed from guild %s (%s)", guild.name, guild.id)
+        except Exception as exc:
+            logger.error("Failed to mark guild %s inactive: %s", guild.id, exc)
+
+    async def on_guild_update(self, before: discord.Guild, after: discord.Guild):
+        if before.name == after.name and before.icon == after.icon:
+            return
+        logger = logging.getLogger("bot")
+        try:
+            await asyncio.to_thread(
+                config_store.ensure_guild_record,
+                after.id,
+                after.name,
+                after.icon.key if after.icon else None,
+            )
+        except Exception as exc:
+            logger.warning("Failed to update guild %s metadata: %s", after.id, exc)
+
+    async def on_application_command_error(self, ctx: discord.ApplicationContext, error: discord.DiscordException) -> None:
+        if isinstance(error, (commands.CheckFailure, discord.CheckFailure)):
+            return
+        logger = logging.getLogger("bot")
+        cmd_name = getattr(getattr(ctx, "command", None), "qualified_name", "unknown")
+        logger.error("Unhandled error in application command %s: %s", cmd_name, error, exc_info=error)
+
+    async def close(self):
+        midnight_task = getattr(self, "midnight_log_task", None)
+        if midnight_task is not None and not midnight_task.done():
+            midnight_task.cancel()
+        await super().close()
 
     def load_extensions(self):
         for ext in self.initial_extensions:
@@ -55,27 +141,19 @@ class MyBot(commands.Bot):
 
 def setup_daily_logger():
     """設定每日日誌"""
-    # 清除現有的 handlers
-    logging.getLogger().handlers.clear()
-
-    # 創建日誌目錄
-    if not os.path.exists("logs"):
-        os.makedirs("logs")
-
     log_dir = Path("logs")
-    if not log_dir.is_dir():
-        log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     # 設定日誌檔案名稱
     log_file = log_dir / f"bot_{datetime.now():%Y%m%d}.log"
 
-    # 重新配置日誌
+    # 重新配置日誌（force=True 會先安全關閉並移除既有的 handlers）
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(levelname)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=[logging.FileHandler(log_file, encoding="utf-8"), logging.StreamHandler()],
-        force=True,  # 強制重新設定
+        force=True,
     )
 
     return logging.getLogger()
@@ -88,16 +166,100 @@ def setup_tmp_dir():
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
 
-async def main():
-    db.run_migrations()
+async def _wait_interruptible(seconds: float, shutdown_event: asyncio.Event) -> None:
+    try:
+        await asyncio.wait_for(shutdown_event.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        return
 
-    logger = None
-    current_date = None
-    while True:
-        now = datetime.now()
-        today = now.strftime("%Y%m%d")
 
-        # 檢查是否需要更新日誌檔案
+async def _prune_sessions_loop(shutdown_event: asyncio.Event) -> None:
+    logger = logging.getLogger("web.session")
+    while not shutdown_event.is_set():
+        try:
+            pruned = await asyncio.to_thread(web_session_model.prune_expired_sessions)
+            if pruned:
+                logger.info("Pruned %d expired web sessions", pruned)
+        except Exception as exc:
+            logger.warning("Failed to prune expired web sessions: %s", exc)
+        await _wait_interruptible(SESSION_PRUNE_INTERVAL_SECONDS, shutdown_event)
+
+
+async def _maintenance_loop(shutdown_event: asyncio.Event) -> None:
+    logger = logging.getLogger("bot.maintenance")
+    while not shutdown_event.is_set():
+        try:
+            pruned = await asyncio.to_thread(log_model.prune_old_logs, LOG_RETENTION_DAYS)
+            if pruned:
+                logger.info("Pruned %d command logs older than %d days", pruned, LOG_RETENTION_DAYS)
+        except Exception as exc:
+            logger.warning("Failed to prune old command logs: %s", exc)
+        await _wait_interruptible(LOG_PRUNE_INTERVAL_SECONDS, shutdown_event)
+
+
+async def run_web_server(runtime: BotRuntime, shutdown_event: asyncio.Event) -> None:
+    """Run FastAPI + Uvicorn completely isolated from the Discord bot lifecycle."""
+    logger = logging.getLogger("web")
+
+    if not CONFIG.web.enabled:
+        logger.warning("Web dashboard disabled: web.enabled is false")
+        return
+    web_errors = validate_web_config(CONFIG)
+    if web_errors:
+        for err in web_errors:
+            logger.warning("Web dashboard disabled: %s", err)
+        return
+
+    try:
+        import uvicorn
+
+        from web.app import create_app
+    except Exception as exc:
+        logger.error("Web dashboard disabled: failed to import web dependencies (%s)", exc)
+        return
+
+    prune_task: Optional[asyncio.Task] = None
+    try:
+        app = create_app(runtime)
+        uvicorn_config = uvicorn.Config(
+            app,
+            host=CONFIG.web.host,
+            port=CONFIG.web.port,
+            log_config=None,
+            proxy_headers=True,
+            forwarded_allow_ips=CONFIG.web.trusted_proxy_ips,
+        )
+        server = uvicorn.Server(uvicorn_config)
+        # Prevent Uvicorn from hijacking SIGINT/SIGTERM from bot.py's lifecycle coordinator
+        server.install_signal_handlers = lambda: None
+        runtime.web_server = server
+
+        prune_task = asyncio.create_task(_prune_sessions_loop(shutdown_event), name="web-session-pruner")
+        logger.info("Starting Web dashboard on http://%s:%s", CONFIG.web.host, CONFIG.web.port)
+        await server.serve()
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:
+        # Catch BaseException (including SystemExit raised by Uvicorn on port-bind errors)
+        # so a web server failure NEVER crashes or stops the Discord bot.
+        logger.error("Web server stopped unexpectedly (Discord bot continues running): %s", exc, exc_info=True)
+    finally:
+        runtime.web_server = None
+        if prune_task is not None and not prune_task.done():
+            prune_task.cancel()
+            try:
+                await prune_task
+            except asyncio.CancelledError:
+                pass
+
+
+async def run_bot_loop(runtime: BotRuntime, shutdown_event: asyncio.Event) -> None:
+    """Run the Discord bot with automatic reconnect until shutdown_event is set."""
+    logger = logging.getLogger("bot")
+    current_date = datetime.now().strftime("%Y%m%d")
+
+    while not shutdown_event.is_set():
+        today = datetime.now().strftime("%Y%m%d")
         if current_date != today:
             logger = setup_daily_logger()
             current_date = today
@@ -105,22 +267,99 @@ async def main():
 
         setup_tmp_dir()
 
-        async with MyBot() as bot:
+        async with MyBot(runtime=runtime) as bot:
+            runtime.bot = bot
+            shutdown_watcher: Optional[asyncio.Task] = None
             try:
                 if os.environ.get("CI_RUNNING") == "true":
                     logger.info("CI 環境中，將不會啟動機器人")
-                    await asyncio.sleep(30)
+                    await _wait_interruptible(30, shutdown_event)
+                    break
 
-                async with bot:
-                    bot.load_extensions()
-                    # 交由外層 while-loop 負責重啟，避免在關閉時與內部重連產生競態
-                    await bot.start(utils.BOT_TOKEN)
+                async def _watch_shutdown() -> None:
+                    await shutdown_event.wait()
+                    if not bot.is_closed():
+                        await bot.close()
+
+                shutdown_watcher = asyncio.create_task(_watch_shutdown(), name="bot-shutdown-watcher")
+                bot.load_extensions()
+                # 交由外層 while-loop 負責重啟，避免在關閉時與內部重連產生競態
+                await bot.start(utils.BOT_TOKEN)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("Discord bot encountered an error: %s", exc, exc_info=True)
             finally:
-                # 確保正常關閉，避免殘留資源或已關閉的會話被重用
+                if shutdown_watcher is not None and not shutdown_watcher.done():
+                    shutdown_watcher.cancel()
+                    try:
+                        await shutdown_watcher
+                    except asyncio.CancelledError:
+                        pass
                 if not bot.is_closed():
                     await bot.close()
-        await asyncio.sleep(10)  # 確保在重啟前有短暫的延遲
+                runtime.bot = None
+
+        if not shutdown_event.is_set():
+            await _wait_interruptible(10, shutdown_event)
+
+
+async def main() -> bool:
+    setup_tmp_dir()
+    db.run_migrations()
+    logger = setup_daily_logger()
+    logger.info("啟動 Discord 機器人與設定面板...")
+
+    shutdown_event = asyncio.Event()
+    runtime = BotRuntime(config_store=config_store, shutdown_event=shutdown_event)
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, runtime.request_shutdown)
+        except NotImplementedError:
+            pass
+
+    maintenance_task = asyncio.create_task(_maintenance_loop(shutdown_event), name="log-maintenance")
+    web_task = asyncio.create_task(run_web_server(runtime, shutdown_event), name="web-server")
+    bot_task = asyncio.create_task(run_bot_loop(runtime, shutdown_event), name="discord-bot")
+
+    try:
+        # Wait for the Discord bot loop to exit (web_task failures are isolated and do NOT stop bot_task)
+        await bot_task
+    finally:
+        shutdown_event.set()
+        if runtime.web_server is not None:
+            runtime.web_server.should_exit = True
+        if not web_task.done():
+            try:
+                await asyncio.wait_for(web_task, timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for web server shutdown; cancelling task")
+                web_task.cancel()
+                try:
+                    await web_task
+                except asyncio.CancelledError:
+                    pass
+        if not maintenance_task.done():
+            maintenance_task.cancel()
+            try:
+                await maintenance_task
+            except asyncio.CancelledError:
+                pass
+        pending_bg = [t for t in list(runtime.background_tasks) if not t.done()]
+        for task in pending_bg:
+            task.cancel()
+        if pending_bg:
+            await asyncio.gather(*pending_bg, return_exceptions=True)
+        await runtime.close_http_session()
+        db.engine.dispose()
+
+    return runtime.restart_requested
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    should_restart = asyncio.run(main())
+    if should_restart:
+        logging.shutdown()
+        os.execl(sys.executable, sys.executable, *sys.argv)
