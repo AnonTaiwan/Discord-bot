@@ -13,6 +13,13 @@ class Voice(commands.Cog):
         self.bot = bot
         self.logger = utils.get_logger(__name__)
         self.logger.info("cog/voice.py: 日誌系統初始化完成")
+        if self.bot.is_ready():
+            self.guild = self.bot.get_guild(utils.CRYCHIC_GUILD_ID)
+            if not self.check_kick_reservation.is_running():
+                self.check_kick_reservation.start()
+
+    def cog_unload(self):
+        self.check_kick_reservation.cancel()
 
     voice_kick_command_group = discord.SlashCommandGroup(name="voice-kick", description="語音頻道踢出預約相關指令")
 

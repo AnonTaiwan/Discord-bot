@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 
 import aiohttp
@@ -18,6 +19,11 @@ class Say(commands.Cog):
         self.bot = bot
         self.logger = utils.get_logger(__name__)
         self.logger.info("cog/say.py: 日誌系統初始化完成")
+        if self.bot.is_ready() and not self.check_scheduled_messages.is_running():
+            self.check_scheduled_messages.start()
+
+    def cog_unload(self):
+        self.check_scheduled_messages.cancel()
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -78,7 +84,7 @@ class Say(commands.Cog):
 
             if member is not None:
                 await ctx.defer(ephemeral=True)
-                webhook_data = user_webhook.get_webhook_data(member.id, channel.id)
+                webhook_data = await asyncio.to_thread(user_webhook.get_webhook_data, member.id, channel.id)
 
                 name = member.display_name
                 avatar_bytes = await member.display_avatar.read()
