@@ -16,3 +16,6 @@ config/
 !config/sample-config.yaml
 
 *.db
+*.db-wal
+*.db-shm
+*.db.*.bak
