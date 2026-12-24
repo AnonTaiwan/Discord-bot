@@ -1,41 +1,83 @@
 from typing import Optional
 
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import Field, SQLModel, UniqueConstraint, select
 
 from internal import db
+from internal.security import decrypt_webhook_token, encrypt_webhook_token
 
 
 class UserWebhookData(SQLModel, table=True):
-    __table_args__ = (UniqueConstraint("user_id", "channel_id", name="uq_user_channel"),)
+    __table_args__ = (UniqueConstraint("guild_id", "user_id", "channel_id", name="uq_userwebhook_guild_user_channel"),)
 
     id: Optional[int] = Field(default=None, primary_key=True)
+    guild_id: int = Field(index=True, nullable=False)
     user_id: int = Field(nullable=False)
     channel_id: int = Field(nullable=False)
     webhook_id: int = Field(nullable=False)
     webhook_token: str = Field(nullable=False)
-    name: str = Field(nullable=False)
-    icon: bytes = Field(nullable=False)
+    name: str = Field(default="", nullable=False)
+    icon: bytes = Field(default=b"", nullable=False)
 
 
-def get_webhook_data(user_id: int, channel_id: int) -> UserWebhookData | None:
-    with db.get_session() as session:
-        return session.exec(
-            select(UserWebhookData).where(UserWebhookData.user_id == user_id, UserWebhookData.channel_id == channel_id)
-        ).first()
-
-
-async def update_user_webhook(user_id: int, channel_id: int, webhook_id: int, webhook_token: str, name: str, icon: bytes):
-    with db.get_session() as session:
-        user_webhook_data = session.exec(
-            select(UserWebhookData).where(UserWebhookData.user_id == user_id, UserWebhookData.channel_id == channel_id)
-        ).first()
-        if user_webhook_data:
-            user_webhook_data.webhook_id = webhook_id
-            user_webhook_data.webhook_token = webhook_token
-            user_webhook_data.name = name
-            user_webhook_data.icon = icon
-        else:
-            user_webhook_data = UserWebhookData(
-                user_id=user_id, channel_id=channel_id, webhook_id=webhook_id, webhook_token=webhook_token, name=name, icon=icon
+def get_webhook_data(guild_id: int, user_id: int, channel_id: int) -> Optional[UserWebhookData]:
+    with db.get_read_session() as session:
+        obj = session.exec(
+            select(UserWebhookData).where(
+                UserWebhookData.guild_id == guild_id,
+                UserWebhookData.user_id == user_id,
+                UserWebhookData.channel_id == channel_id,
             )
-            session.add(user_webhook_data)
+        ).first()
+    if obj is not None:
+        obj.webhook_token = decrypt_webhook_token(obj.webhook_token)
+    return obj
+
+
+def update_user_webhook(
+    guild_id: int,
+    user_id: int,
+    channel_id: int,
+    webhook_id: int,
+    webhook_token: str,
+    name: str = "",
+    icon: bytes = b"",
+) -> UserWebhookData:
+    stored_token = encrypt_webhook_token(webhook_token)
+    with db.get_session() as session:
+        stmt = (
+            sqlite_insert(UserWebhookData)
+            .values(
+                guild_id=guild_id,
+                user_id=user_id,
+                channel_id=channel_id,
+                webhook_id=webhook_id,
+                webhook_token=stored_token,
+                name=name,
+                icon=icon,
+            )
+            .on_conflict_do_update(
+                index_elements=[
+                    UserWebhookData.guild_id,
+                    UserWebhookData.user_id,
+                    UserWebhookData.channel_id,
+                ],
+                set_={
+                    "webhook_id": webhook_id,
+                    "webhook_token": stored_token,
+                    "name": name,
+                    "icon": icon,
+                },
+            )
+        )
+        session.execute(stmt)
+        user_webhook_data = session.exec(
+            select(UserWebhookData).where(
+                UserWebhookData.guild_id == guild_id,
+                UserWebhookData.user_id == user_id,
+                UserWebhookData.channel_id == channel_id,
+            )
+        ).first()
+        assert user_webhook_data is not None
+    user_webhook_data.webhook_token = webhook_token
+    return user_webhook_data
