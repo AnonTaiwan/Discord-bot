@@ -35,6 +35,30 @@ class RoutineMessage(commands.Cog):
 
         self.logger = utils.get_logger(__name__)
         self.logger.info("cog/routine_message.py: 日誌系統初始化完成")
+        if self.bot.is_ready():
+            self._start_loops()
+
+    def _start_loops(self):
+        if not self.fall_remind.is_running():
+            self.fall_remind.start()
+
+        if not self.CAP_remind.is_running():
+            self.CAP_remind.start()
+
+        if not self.anon_taiwan_anniversary_remind.is_running():
+            self.anon_taiwan_anniversary_remind.start()
+
+        if not self.greeting_message.is_running():
+            self.greeting_message.start()
+
+    def cog_unload(self):
+        self.retouch_picture_remind.cancel()
+        self.fall_remind.cancel()
+        self.GSAT_AST_remind.cancel()
+        self.CAP_remind.cancel()
+        self.anon_taiwan_anniversary_remind.cancel()
+        self.lunar_new_year_remind.cancel()
+        self.greeting_message.cancel()
 
     @commands.Cog.listener()
     async def on_ready(self):

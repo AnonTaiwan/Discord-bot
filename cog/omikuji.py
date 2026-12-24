@@ -5,6 +5,7 @@ import discord
 from discord.ext import commands, tasks
 
 from internal import utils
+from internal.security import validate_static_basename
 from model import omikuji
 from model.log import log_task
 
@@ -56,6 +57,13 @@ class Omikuji(commands.Cog):
 
         self.logger = utils.get_logger(__name__)
         self.logger.info("cog/omikuji.py: 日誌系統初始化完成")
+        if self.bot.is_ready():
+            self.commend_cog = self.bot.get_cog("Commend")
+            if not self.daily_message.is_running():
+                self.daily_message.start()
+
+    def cog_unload(self):
+        self.daily_message.cancel()
 
     omikuji_command_group = discord.SlashCommandGroup("omikuji", "每日運勢抽籤相關指令")
 
@@ -76,11 +84,13 @@ class Omikuji(commands.Cog):
                     return False
 
                 try:
-                    if e["pic_path"] and e["pic_path"].exists():
-                        pic = discord.File(str(e["pic_path"]))
-                        await ctx.respond(file=pic, content=e["message"])
-                    else:
-                        await ctx.respond(content=e["message"])
+                    if e["pic_path"]:
+                        safe_pic = validate_static_basename(e["pic_path"].name, OMIKUJI_STATIC_DIR)
+                        if safe_pic.exists():
+                            pic = discord.File(str(safe_pic), filename=safe_pic.name)
+                            await ctx.respond(file=pic, content=e["message"])
+                            return True
+                    await ctx.respond(content=e["message"])
                     return True
                 except Exception as e:
                     self.logger.error(f"Error sending sticker: {e}")
@@ -120,7 +130,7 @@ class Omikuji(commands.Cog):
             if await self.__fun_event(ctx):
                 return
 
-            PIC_PATH = OMIKUJI_STATIC_DIR / f"{result}.jpg"
+            PIC_PATH = validate_static_basename(f"{result}.jpg", OMIKUJI_STATIC_DIR)
             if PIC_PATH.exists():
                 pic = discord.File(str(PIC_PATH), filename=PIC_PATH.name)
                 if self.__is_exam_days():

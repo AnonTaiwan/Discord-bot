@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 from functools import wraps
 from typing import Optional
@@ -35,7 +36,8 @@ def log_task(task_name: str):
     def decorator(func):
         @wraps(func)
         async def wrapper(*args, **kwargs):
-            record_log(
+            await asyncio.to_thread(
+                record_log,
                 user_name="System",
                 command_content=f"Task: {task_name}",
                 user_id=None,

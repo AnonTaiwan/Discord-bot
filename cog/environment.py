@@ -1,6 +1,5 @@
 import asyncio
 import importlib
-import os
 import subprocess
 import sys
 from datetime import datetime
@@ -9,6 +8,9 @@ import discord
 from discord.ext import commands
 
 from internal import utils
+from internal.security import validate_static_basename
+
+JSON_DIR = utils.ROOT_DIR / "JSON"
 
 
 class Environment(commands.Cog):
@@ -38,11 +40,11 @@ class Environment(commands.Cog):
         if message.content == "!JSON_Update" and message.author.id in utils.DEVELOPER and message.attachments:
             for attachment in message.attachments:
                 if attachment.filename.endswith(".json"):
-                    path = os.path.join("JSON", attachment.filename)
-                    # 修正：將 str 轉為 Path 物件以符合 save 的型別要求
-                    from pathlib import Path
-
-                    path_obj = Path(path)
+                    try:
+                        path_obj = validate_static_basename(attachment.filename, JSON_DIR)
+                    except ValueError as exc:
+                        await message.channel.send(f"❌ 檔案路徑驗證失敗：`{exc}`")
+                        continue
                     await attachment.save(fp=path_obj)
                     await message.channel.send(f"♻️ 已更新 `{attachment.filename}`")
                     # 使用 display_name 以支援 User/Member

@@ -24,6 +24,11 @@ class RoutineManage(commands.Cog):
         self.bot = bot
         self.logger = utils.get_logger(__name__)
         self.logger.info("cog/routine_manage.py: 日誌系統初始化完成")
+        if self.bot.is_ready() and not self.channel_countdown_update.is_running():
+            self.channel_countdown_update.start()
+
+    def cog_unload(self):
+        self.channel_countdown_update.cancel()
 
     @commands.Cog.listener()
     async def on_ready(self):
