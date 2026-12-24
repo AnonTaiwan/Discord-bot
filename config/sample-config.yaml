@@ -1,12 +1,30 @@
 discord:
   token: Put your discord bot token here
+  client_id: "" # Discord Application Client ID (required for web OAuth)
+  client_secret: "" # Discord Application Client Secret (required for web OAuth)
   developer_ids:
     - discord_id_1
     - discord_id_2
     - discord_id_3
+
 database:
   filename: sqlite.db
+
 google:
   google_client_id: Put your google clientID here
   google_client_secret: Put your client secret here
   google_refresh_token: Put your refresh token here
+
+web:
+  enabled: false # Set to true after configuring OAuth credentials and session_secret
+  host: "127.0.0.1"
+  port: 8000
+  public_base_url: "https://bot.example.com" # Use http://localhost:8000 for local dev
+  session_secret: "" # >= 32 chars random secret (e.g. `openssl rand -hex 32`)
+  cookie_secure: true # Set to false only for local HTTP dev
+  trusted_proxy_ips: "127.0.0.1" # Comma-separated reverse proxy IPs for X-Forwarded-For
+  auth_rate_limit: 10
+  auth_rate_window_seconds: 60
+  mutation_rate_limit: 60
+  mutation_rate_window_seconds: 60
+
