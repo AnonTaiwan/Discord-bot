@@ -1,14 +1,18 @@
+import asyncio
 import random
 
 import discord
 from discord.ext import commands
 
 from internal import utils
-
-gacha_rate = [785, 185, 30]  # 各稀有度的抽中機率 N, R, SR
-gacha_rate_fes = [755, 185, 60]  # FES 模式下的抽中機率 N, R, SR
-gacha_result = ["<:BA_gacha_N:1407235400346505226>", "<:BA_gacha_R:1407235415446126663>", "<:BA_gacha_SR:1407235426300858408>"]
-allowed_channels = [1407248459949543455]  # 機器人遊樂場
+from internal.guild_config import (
+    config_store,
+    is_developer,
+    is_guild_admin,
+    is_in_bot_playground_async,
+    require_module,
+)
+from internal.module_schemas import GachaConfig
 
 
 class Gacha(commands.Cog):
@@ -20,45 +24,39 @@ class Gacha(commands.Cog):
 
     gacha_command_group = discord.SlashCommandGroup("gacha", "蔚藍檔案抽卡模擬相關指令")
 
-    @commands.Cog.listener()
-    async def on_ready(self):
-        pass
-
-    def __get_gacha_result(self, is_fes=False):
+    def __get_gacha_result(self, cfg: GachaConfig, is_fes: bool = False) -> str:
         """隨機抽取一個結果"""
-        rand = random.randint(1, 1000)
+        emojis = [cfg.emoji_n, cfg.emoji_r, cfg.emoji_sr]
+        rates = cfg.fes_rates if is_fes else cfg.normal_rates
+        return random.choices(emojis, weights=rates, k=1)[0]
 
-        # Fes gacha
-        if is_fes:
-            if rand <= gacha_rate_fes[0]:
-                return gacha_result[0]  # N
-            elif rand <= gacha_rate_fes[0] + gacha_rate_fes[1]:
-                return gacha_result[1]  # R
-            else:
-                return gacha_result[2]  # SR
+    async def __is_valid_request(self, ctx: discord.ApplicationContext, cfg: GachaConfig) -> bool:
+        if ctx.guild is None:
+            return False
+        if is_developer(ctx.author) or is_guild_admin(ctx.author):
+            return True
 
-        # Normal gacha
-        if rand <= gacha_rate[0]:
-            return gacha_result[0]  # N
-        elif rand <= gacha_rate[0] + gacha_rate[1]:
-            return gacha_result[1]  # R
-        else:
-            return gacha_result[2]  # SR
-
-    def __is_valid_request(self, ctx: discord.ApplicationContext):
-        return utils.is_developer(ctx.author) or utils.is_in_bot_playground(ctx.channel)
+        if cfg.restrict_to_playground and cfg.allowed_channel_ids:
+            return await is_in_bot_playground_async(ctx.channel) or ctx.channel.id in cfg.allowed_channel_ids
+        if cfg.restrict_to_playground:
+            return await is_in_bot_playground_async(ctx.channel)
+        if cfg.allowed_channel_ids:
+            return ctx.channel.id in cfg.allowed_channel_ids
+        return True
 
     async def __send_no_permission_message(self, ctx: discord.ApplicationContext):
-        await ctx.respond("❌ 你沒有權限使用此指令", ephemeral=True)
+        await ctx.respond("❌ 你沒有權限在此頻道使用此指令", ephemeral=True)
         self.logger.warning(f"❌ {ctx.author.name} 嘗試使用指令，但沒有權限。")
 
     @gacha_command_group.command(name="normal", description="抽一抽普通池")
+    @require_module("gacha")
     async def gacha(self, ctx: discord.ApplicationContext):
-        if not self.__is_valid_request(ctx):
+        cfg: GachaConfig = await asyncio.to_thread(config_store.get_module_config, ctx.guild.id, "gacha")  # type: ignore[assignment]
+        if not await self.__is_valid_request(ctx, cfg):
             await self.__send_no_permission_message(ctx)
             return
 
-        result = self.__get_gacha_result()
+        result = self.__get_gacha_result(cfg, is_fes=False)
 
         try:
             await ctx.respond(result)
@@ -67,16 +65,18 @@ class Gacha(commands.Cog):
             self.logger.error(f"Error in gacha command: {e}")
 
     @gacha_command_group.command(name="normal10", description="抽十抽普通池")
+    @require_module("gacha")
     async def gacha10(self, ctx: discord.ApplicationContext):
-        if not self.__is_valid_request(ctx):
+        cfg: GachaConfig = await asyncio.to_thread(config_store.get_module_config, ctx.guild.id, "gacha")  # type: ignore[assignment]
+        if not await self.__is_valid_request(ctx, cfg):
             await self.__send_no_permission_message(ctx)
             return
 
-        result1 = [self.__get_gacha_result() for _ in range(5)]
-        result2 = [self.__get_gacha_result() for _ in range(5)]
+        result1 = [self.__get_gacha_result(cfg, is_fes=False) for _ in range(5)]
+        result2 = [self.__get_gacha_result(cfg, is_fes=False) for _ in range(5)]
 
-        if result2[4] == gacha_result[0]:
-            result2[4] = gacha_result[1]  # 保底
+        if result2[4] == cfg.emoji_n:
+            result2[4] = cfg.emoji_r  # 保底
 
         results = " ".join(result1) + "\n" + " ".join(result2)
 
@@ -87,12 +87,14 @@ class Gacha(commands.Cog):
             self.logger.error(f"Error in gacha10 command: {e}")
 
     @gacha_command_group.command(name="fes", description="抽一抽 FES 池")
+    @require_module("gacha")
     async def fes_gacha(self, ctx: discord.ApplicationContext):
-        if self.__is_valid_request(ctx) is False:
+        cfg: GachaConfig = await asyncio.to_thread(config_store.get_module_config, ctx.guild.id, "gacha")  # type: ignore[assignment]
+        if not await self.__is_valid_request(ctx, cfg):
             await self.__send_no_permission_message(ctx)
             return
 
-        result = self.__get_gacha_result(is_fes=True)
+        result = self.__get_gacha_result(cfg, is_fes=True)
 
         try:
             await ctx.respond(result)
@@ -101,16 +103,18 @@ class Gacha(commands.Cog):
             self.logger.error(f"Error in fes_gacha command: {e}")
 
     @gacha_command_group.command(name="fes10", description="抽十抽 FES 池")
+    @require_module("gacha")
     async def fes_gacha10(self, ctx: discord.ApplicationContext):
-        if self.__is_valid_request(ctx) is False:
+        cfg: GachaConfig = await asyncio.to_thread(config_store.get_module_config, ctx.guild.id, "gacha")  # type: ignore[assignment]
+        if not await self.__is_valid_request(ctx, cfg):
             await self.__send_no_permission_message(ctx)
             return
 
-        result1 = [self.__get_gacha_result(is_fes=True) for _ in range(5)]
-        result2 = [self.__get_gacha_result(is_fes=True) for _ in range(5)]
+        result1 = [self.__get_gacha_result(cfg, is_fes=True) for _ in range(5)]
+        result2 = [self.__get_gacha_result(cfg, is_fes=True) for _ in range(5)]
 
-        if result2[4] == gacha_result[0]:
-            result2[4] = gacha_result[1]  # 保底
+        if result2[4] == cfg.emoji_n:
+            result2[4] = cfg.emoji_r  # 保底
 
         results = " ".join(result1) + "\n" + " ".join(result2)
 
