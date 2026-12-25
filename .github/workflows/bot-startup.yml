@@ -1,5 +1,8 @@
 name: Bot Startup
-run-name: ${{ github.actor }} is Testing Bot Startup 
+run-name: ${{ github.actor }} is Testing Bot Startup
+
+permissions:
+  contents: read
 
 on:
   push:
@@ -21,7 +24,7 @@ jobs:
 
     steps:
     - name: Checkout Code
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
 
     - name: Setup Python ${{ matrix.python-version }}
       uses: actions/setup-python@v6
@@ -38,27 +41,53 @@ jobs:
         python -m pip install --upgrade pip
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
-    - name: Setup Environment
-      run: |
-        source .venv/bin/activate
-        scripts/manage.sh setup
-
-    - name: Check Environment
-      run: |
-        source .venv/bin/activate
-        scripts/manage.sh check
-      env:
-        CI_RUNNING: true
-
     - name: Set Discord Bot Config
-      env:
-        DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_FOR_CI_TOKEN }}
       run: |
         cp config/sample-config.yaml config/config.yaml
-        sed -i "s/Put your discord bot token here/${DISCORD_BOT_TOKEN}/" config/config.yaml
+        sed -i 's/Put your discord bot token here/ci-dummy-token/' config/config.yaml
         sed -i 's/discord_id_1/123456789012345678/' config/config.yaml
         sed -i 's/discord_id_2/123456789012345678/' config/config.yaml
         sed -i 's/discord_id_3/123456789012345678/' config/config.yaml
+
+    - name: Environment & Import Smoke Check (Internal, Model, Web App & Cogs)
+      env:
+        CI_RUNNING: true
+      run: |
+        source .venv/bin/activate
+        python - <<'EOF'
+        import importlib
+        from pathlib import Path
+
+        try:
+            from internal.runtime import BotRuntime
+        except ImportError:
+            from web import BotRuntime
+        from web.app import create_app
+
+        for pkg_name in ("internal", "model"):
+            pkg_files = sorted(
+                p for p in Path(pkg_name).glob("*.py") if not p.name.startswith("_")
+            )
+            assert pkg_files, f"No {pkg_name} modules found"
+            for mod_path in pkg_files:
+                module_name = f"{pkg_name}.{mod_path.stem}"
+                importlib.import_module(module_name)
+                print(f"Imported {module_name}")
+
+        app = create_app(BotRuntime())
+        assert app is not None, "create_app returned None"
+
+        cog_files = sorted(p for p in Path("cog").glob("*.py") if not p.name.startswith("_"))
+        assert cog_files, "No cog modules found"
+        for cog_path in cog_files:
+            module_name = f"cog.{cog_path.stem}"
+            mod = importlib.import_module(module_name)
+            setup_fn = getattr(mod, "setup", None)
+            assert callable(setup_fn), f"{module_name} missing callable setup(bot)"
+            print(f"Verified {module_name}.setup")
+
+        print(f"Smoke check passed: internal + model + web.app.create_app + {len(cog_files)} cogs")
+        EOF
 
     - name: Start Bot
       id: start-bot
