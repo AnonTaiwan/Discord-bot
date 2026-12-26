@@ -1,3 +1,4 @@
+import threading
 from collections import deque
 from time import monotonic
 from typing import Hashable
@@ -8,6 +9,7 @@ class SlidingWindowRateLimiter:
         self.limit = max(1, int(limit))
         self.window_seconds = max(1, int(window_seconds))
         self.max_keys = max(100, int(max_keys))
+        self._lock = threading.Lock()
         self._events: dict[Hashable, deque[float]] = {}
 
     def _prune_stale_keys(self, now: float, window_seconds: int) -> None:
@@ -24,26 +26,27 @@ class SlidingWindowRateLimiter:
         eff_limit = max(1, int(self.limit if limit is None else limit))
         eff_window = max(1, int(self.window_seconds if window_seconds is None else window_seconds))
 
-        now = monotonic()
-        cutoff = now - eff_window
-        events = self._events.get(key)
+        with self._lock:
+            now = monotonic()
+            cutoff = now - eff_window
+            events = self._events.get(key)
 
-        if events is not None:
-            while events and events[0] < cutoff:
-                events.popleft()
-            if not events:
-                self._events.pop(key, None)
-                events = None
+            if events is not None:
+                while events and events[0] < cutoff:
+                    events.popleft()
+                if not events:
+                    self._events.pop(key, None)
+                    events = None
 
-        if events is not None and len(events) >= eff_limit:
-            retry_after = eff_window - (now - events[0])
-            return False, max(0.0, retry_after)
+            if events is not None and len(events) >= eff_limit:
+                retry_after = eff_window - (now - events[0])
+                return False, max(0.0, retry_after)
 
-        if events is None:
-            if len(self._events) >= self.max_keys:
-                self._prune_stale_keys(now, eff_window)
-            events = deque()
-            self._events[key] = events
+            if events is None:
+                if len(self._events) >= self.max_keys:
+                    self._prune_stale_keys(now, eff_window)
+                events = deque()
+                self._events[key] = events
 
-        events.append(now)
-        return True, 0.0
+            events.append(now)
+            return True, 0.0

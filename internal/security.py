@@ -1,13 +1,100 @@
+import base64
+import functools
 import ipaddress
+import logging
 import re
 import socket
+from collections.abc import Collection
+from enum import IntFlag, StrEnum
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlparse
 
+from internal.config import CONFIG, is_valid_session_secret
+
+logger = logging.getLogger(__name__)
+
+
+class DiscordPermission(StrEnum):
+    """Discord permission attribute names matching `discord.Permissions`."""
+
+    ADMINISTRATOR = "administrator"
+    MANAGE_GUILD = "manage_guild"
+    MANAGE_ROLES = "manage_roles"
+    MANAGE_CHANNELS = "manage_channels"
+    MANAGE_WEBHOOKS = "manage_webhooks"
+    VIEW_CHANNEL = "view_channel"
+    SEND_MESSAGES = "send_messages"
+    BAN_MEMBERS = "ban_members"
+    KICK_MEMBERS = "kick_members"
+    MODERATE_MEMBERS = "moderate_members"
+    MENTION_EVERYONE = "mention_everyone"
+
+
+class DiscordPermissionBit(IntFlag):
+    """Discord HTTP/OAuth2 permission bitflags."""
+
+    KICK_MEMBERS = 1 << 1
+    ADMINISTRATOR = 1 << 3
+    MANAGE_CHANNELS = 1 << 4
+    MANAGE_GUILD = 1 << 5
+    VIEW_CHANNEL = 1 << 10
+    SEND_MESSAGES = 1 << 11
+    MANAGE_MESSAGES = 1 << 13
+    EMBED_LINKS = 1 << 14
+    ATTACH_FILES = 1 << 15
+    READ_MESSAGE_HISTORY = 1 << 16
+    CONNECT = 1 << 20
+    SPEAK = 1 << 21
+    MOVE_MEMBERS = 1 << 24
+    MANAGE_ROLES = 1 << 28
+    MANAGE_WEBHOOKS = 1 << 29
+    MODERATE_MEMBERS = 1 << 40
+
+
 SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+ALLOWED_STATIC_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+PRIVILEGED_ROLE_PERMISSIONS: tuple[DiscordPermission, ...] = (
+    DiscordPermission.ADMINISTRATOR,
+    DiscordPermission.MANAGE_GUILD,
+    DiscordPermission.MANAGE_ROLES,
+    DiscordPermission.MANAGE_CHANNELS,
+    DiscordPermission.MANAGE_WEBHOOKS,
+    DiscordPermission.BAN_MEMBERS,
+    DiscordPermission.KICK_MEMBERS,
+    DiscordPermission.MODERATE_MEMBERS,
+    DiscordPermission.MENTION_EVERYONE,
+)
+CHANNEL_PERM_VIEW: tuple[DiscordPermission, ...] = (DiscordPermission.VIEW_CHANNEL,)
+CHANNEL_PERM_POST: tuple[DiscordPermission, ...] = (
+    DiscordPermission.VIEW_CHANNEL,
+    DiscordPermission.SEND_MESSAGES,
+)
+CHANNEL_PERM_MANAGE: tuple[DiscordPermission, ...] = (
+    DiscordPermission.VIEW_CHANNEL,
+    DiscordPermission.MANAGE_CHANNELS,
+)
+CHANNEL_PERM_WEBHOOK_MANAGE: tuple[DiscordPermission, ...] = (
+    DiscordPermission.VIEW_CHANNEL,
+    DiscordPermission.MANAGE_WEBHOOKS,
+)
+CHANNEL_PERM_WEBHOOK_POST: tuple[DiscordPermission, ...] = (
+    DiscordPermission.VIEW_CHANNEL,
+    DiscordPermission.SEND_MESSAGES,
+    DiscordPermission.MANAGE_WEBHOOKS,
+)
+
+_WEBHOOK_HKDF_SALT = b"anontaiwan-discord-bot-webhook-token-v1"
+_WEBHOOK_HKDF_INFO = b"fernet-webhook-token-encryption"
+_WEBHOOK_ENC_PREFIX = "enc:v1:"
 
 
-def validate_static_basename(name: str, base_dir: Path) -> Path:
+def validate_static_basename(
+    name: str,
+    base_dir: Path,
+    *,
+    allowed_extensions: Optional[Collection[str]] = ALLOWED_STATIC_IMAGE_EXTENSIONS,
+) -> Path:
     """Validate a filename as a strict basename inside `base_dir` (no path traversal)."""
     if not isinstance(name, str) or not name:
         raise ValueError("檔案名稱不可為空")
@@ -16,11 +103,71 @@ def validate_static_basename(name: str, base_dir: Path) -> Path:
     if not SAFE_BASENAME_RE.fullmatch(name):
         raise ValueError("檔案名稱僅允許英數字、底線、連字號與點號")
 
+    if allowed_extensions is not None:
+        suffix = Path(name).suffix.lower()
+        if suffix not in allowed_extensions:
+            raise ValueError("檔案副檔名不在允許的圖片格式清單中（僅支援 PNG、JPG、JPEG、GIF、WebP）")
+
     resolved_base = base_dir.resolve()
     resolved_target = (resolved_base / name).resolve()
     if not resolved_target.is_relative_to(resolved_base):
         raise ValueError("檔案路徑超出允許的靜態資源目錄")
     return resolved_target
+
+
+@functools.lru_cache(maxsize=4)
+def _derive_webhook_fernet(secret: str):
+    from cryptography.fernet import Fernet
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=_WEBHOOK_HKDF_SALT,
+        info=_WEBHOOK_HKDF_INFO,
+    )
+    key = base64.urlsafe_b64encode(hkdf.derive(secret.encode("utf-8")))
+    return Fernet(key)
+
+
+def encrypt_webhook_token(token: str) -> str:
+    """Encrypt a Discord webhook token at rest using an HKDF-derived Fernet key.
+
+    Falls back to plaintext when no valid `web.session_secret` is configured.
+    """
+    if not token or token.startswith(_WEBHOOK_ENC_PREFIX):
+        return token
+    secret = CONFIG.web.session_secret
+    if not is_valid_session_secret(secret):
+        return token
+    fernet = _derive_webhook_fernet(secret)
+    ciphertext = fernet.encrypt(token.encode("utf-8")).decode("ascii")
+    return f"{_WEBHOOK_ENC_PREFIX}{ciphertext}"
+
+
+def decrypt_webhook_token(stored: str) -> str:
+    """Decrypt a stored webhook token, gracefully falling back to legacy plaintext rows."""
+    if not stored:
+        return stored
+    if not stored.startswith(_WEBHOOK_ENC_PREFIX):
+        return stored
+    secret = CONFIG.web.session_secret
+    if not is_valid_session_secret(secret):
+        logger.warning("Encrypted webhook token encountered without a valid web.session_secret")
+        return ""
+    payload = stored[len(_WEBHOOK_ENC_PREFIX) :]
+    try:
+        from cryptography.fernet import InvalidToken
+
+        fernet = _derive_webhook_fernet(secret)
+        return fernet.decrypt(payload.encode("ascii")).decode("utf-8")
+    except InvalidToken:
+        logger.warning("Failed to decrypt stored webhook token (session_secret may have rotated)")
+        return ""
+    except (ValueError, TypeError, UnicodeEncodeError, UnicodeDecodeError) as exc:
+        logger.warning("Invalid encrypted webhook token payload: %s", exc)
+        return ""
 
 
 def _assert_public_ip(ip_str: str) -> None:
